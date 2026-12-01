@@ -95,7 +95,7 @@ API_FEED_V2 = "https://apiv2.onlinesales.ai/catalogSyncService/products"
 API_MULTI_LANG = "https://apiv2.onlinesales.ai/catalogSyncService/products/multiLanguage"
 
 BATCH_SIZE = 10
-RATE_LIMIT = 100
+RATE_LIMIT = 20
 RETRY_ATTEMPTS = 1
 RETRY_DELAY = 1
 
