@@ -95,9 +95,9 @@ API_FEED_V2 = "https://apiv2.onlinesales.ai/catalogSyncService/products"
 API_MULTI_LANG = "https://apiv2.onlinesales.ai/catalogSyncService/products/multiLanguage"
 
 BATCH_SIZE = 1
-RATE_LIMIT = 50
-RETRY_ATTEMPTS = 3
-RETRY_DELAY = 2
+RATE_LIMIT = 100
+RETRY_ATTEMPTS = 1
+RETRY_DELAY = 1
 
 ML_FIELDS = {"id", "title", "description", "brand", "category",
              "custom_label_0", "custom_label_1", "custom_label_2",
