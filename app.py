@@ -96,7 +96,7 @@ API_MULTI_LANG = "https://apiv2.onlinesales.ai/catalogSyncService/products/multi
 
 BATCH_SIZE = 5
 RATE_LIMIT = 50
-RETRY_ATTEMPTS = 0
+RETRY_ATTEMPTS = 1
 RETRY_DELAY = 1
 
 ML_FIELDS = {"id", "title", "description", "brand", "category",
