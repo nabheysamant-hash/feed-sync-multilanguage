@@ -154,7 +154,7 @@ class SyncResult:
 
 def parse_csv(uploaded_file) -> tuple[list[str], list[dict]]:
     raw = uploaded_file.getvalue()
-    text = raw.decode("utf-8-sig", errors="replace")    
+    text = raw.decode("utf-8-sig")    
     delimiter = "\t" if uploaded_file.name.endswith(".tsv") else ","
     reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
     rows = list(reader)
