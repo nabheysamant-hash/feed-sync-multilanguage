@@ -94,7 +94,7 @@ def play_mission_complete():
 API_FEED_V2 = "https://apiv2.onlinesales.ai/catalogSyncService/products"
 API_MULTI_LANG = "https://apiv2.onlinesales.ai/catalogSyncService/products/multiLanguage"
 
-BATCH_SIZE = 20
+BATCH_SIZE = 5
 RATE_LIMIT = 50
 RETRY_ATTEMPTS = 0
 RETRY_DELAY = 1
