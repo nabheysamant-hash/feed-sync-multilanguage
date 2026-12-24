@@ -115,6 +115,7 @@ BATCH_SIZE = 50
 RATE_LIMIT = 100
 RETRY_ATTEMPTS = 1
 RETRY_DELAY = 1
+LIVE_ROWS = 8  # batch responses shown while a sync is running
 
 ML_FIELDS = {
     "id", "title", "description", "brand", "category",
@@ -172,6 +173,7 @@ class SyncResult:
     failed: int = 0
     skipped: int = 0
     logs: list = field(default_factory=list)
+    batches: list = field(default_factory=list)  # one row per batch, shown live in the UI
 
 
 # ---------------------------------------------------------------------------
@@ -240,33 +242,119 @@ def _safe_json(resp: requests.Response):
 
 
 def _feed_post(session, endpoint, payload, headers, result, label, retry_attempts=RETRY_ATTEMPTS):
+    """POST one batch. Returns {ok, http, request_id, message} describing Osmos's response."""
     attempts = max(1, int(retry_attempts))
+    outcome = {"ok": False, "http": None, "request_id": "", "message": ""}
     for attempt in range(1, attempts + 1):
         try:
             resp = session.post(endpoint, json=payload, headers=headers, timeout=30)
             body = _safe_json(resp)
-            if resp.status_code == 200:
-                req_id = body.get("request_id", "?") if isinstance(body, dict) else "?"
-                result.logs.append(f"[{label}] OK  request_id={req_id}")
-                return True
-            if isinstance(body, dict):
+            is_json = isinstance(body, dict)
+            api_status = str(body.get("status") or "").upper() if is_json else ""
+            outcome = {
+                "ok": False,
+                "http": resp.status_code,
+                "request_id": str(body.get("request_id") or "") if is_json else "",
+                "message": "",
+            }
+            # HTTP 200 alone is not enough: the body must be JSON and must not report a failure
+            if resp.status_code == 200 and is_json and api_status in ("", "SUCCESS"):
+                outcome["ok"] = True
+                outcome["message"] = body.get("statusMsg") or "Accepted"
+                result.logs.append(f"[{label}] OK  request_id={outcome['request_id'] or '?'}")
+                return outcome
+            if is_json:
                 error = body.get("error") if isinstance(body.get("error"), dict) else {}
+                reason = error.get("message") or body.get("statusMsg") or api_status or "Unknown error"
+                code = error.get("code")
+                outcome["message"] = f"{code}: {reason}" if code else str(reason)
                 msg = (
                     f"[{label}] FAIL  attempt={attempt}/{attempts}  "
-                    f"http={resp.status_code}  code={error.get('code')}  "
-                    f"msg={error.get('message')}  full={json.dumps(body)[:300]}"
+                    f"http={resp.status_code}  code={code}  "
+                    f"msg={reason}  full={json.dumps(body)[:300]}"
                 )
             else:
+                outcome["message"] = f"Unexpected non-JSON response: {resp.text[:120]}"
                 msg = (
                     f"[{label}] FAIL  attempt={attempt}/{attempts}  "
                     f"http={resp.status_code}  body={resp.text[:300]}"
                 )
             result.logs.append(msg)
+        except requests.Timeout as exc:
+            outcome = {"ok": False, "http": None, "request_id": "",
+                       "message": "Timed out: no response, so Osmos may or may not have received it"}
+            result.logs.append(f"[{label}] ERROR  attempt={attempt}/{attempts}  {exc}")
         except requests.RequestException as exc:
+            outcome = {"ok": False, "http": None, "request_id": "",
+                       "message": f"Connection error: {type(exc).__name__}"}
             result.logs.append(f"[{label}] ERROR  attempt={attempt}/{attempts}  {exc}")
         if attempt < attempts:
             time.sleep(RETRY_DELAY)
-    return False
+    return outcome
+
+
+def _render_live(result, status_slot, batch_count, sending=None):
+    """Redraw the live panel: running totals plus the most recent batch responses."""
+    with status_slot.container():
+        c1, c2, c3 = st.columns(3)
+        c1.metric("✅ Accepted", f"{result.synced:,}")
+        c2.metric("❌ Failed", f"{result.failed:,}")
+        c3.metric("⏳ Remaining", f"{result.total - result.synced - result.failed:,}")
+        if sending:
+            st.info(f"Batch {sending}/{batch_count}: waiting for Osmos to respond…")
+        if result.batches:
+            st.caption("Latest batch responses (newest first)")
+            st.dataframe(result.batches[-LIVE_ROWS:][::-1], use_container_width=True, hide_index=True)
+
+
+def _sync_batch(session, endpoint, payload, headers, result, batch, idx, batch_count,
+                progress_bar, status_slot):
+    """Send one batch, record Osmos's response and refresh the live panel."""
+    _render_live(result, status_slot, batch_count, sending=idx + 1)
+    started = time.monotonic()
+    outcome = _feed_post(session, endpoint, payload, headers, result, f"Batch {idx + 1}")
+    if outcome["ok"]:
+        result.synced += len(batch)
+    else:
+        result.failed += len(batch)
+    result.batches.append({
+        "Batch": idx + 1,
+        "Result": "✅ Accepted" if outcome["ok"] else "❌ Failed",
+        "Products": len(batch),
+        "SKUs": f"{batch[0]['id']} … {batch[-1]['id']}" if len(batch) > 1 else batch[0]["id"],
+        "HTTP": str(outcome["http"] or "—"),
+        "Response": outcome["message"],
+        "Request ID": outcome["request_id"],
+        "Seconds": round(time.monotonic() - started, 2),
+    })
+    progress_bar.progress((idx + 1) / batch_count, text=f"Batch {idx + 1}/{batch_count}")
+    _render_live(result, status_slot, batch_count)
+
+
+def show_sync_outcome(result, status_slot):
+    """Final verdict, replacing the live panel. Returns True only if every batch was accepted."""
+    status_slot.empty()
+    if result.failed == 0:
+        st.success(f"**Sync accepted ✅** Osmos accepted all {result.total:,} products ({result.label}).")
+    elif result.synced == 0:
+        st.error(f"**Sync failed ❌** None of the {result.total:,} products were accepted ({result.label}).")
+    else:
+        st.warning(
+            f"**Sync partially failed ⚠️** {result.synced:,} accepted, "
+            f"{result.failed:,} failed ({result.label})."
+        )
+    failures = [b for b in result.batches if b["Result"].startswith("❌")]
+    if failures:
+        st.markdown("**Failed batches**")
+        st.dataframe(failures, use_container_width=True, hide_index=True)
+    with st.expander(f"All batch responses ({len(result.batches)})"):
+        st.dataframe(result.batches, use_container_width=True, hide_index=True)
+    if result.synced:
+        st.caption(
+            "Accepted means Osmos received the batch and queued it for processing. "
+            "Use the Request ID to trace a batch if a product does not show up."
+        )
+    return result.failed == 0
 
 
 def _make_curl(endpoint, retailer_id, token, payload_dict):
@@ -280,7 +368,7 @@ def _make_curl(endpoint, retailer_id, token, payload_dict):
     )
 
 
-def run_v2_sync(retailer_id, token, products, progress_bar, status_text):
+def run_v2_sync(retailer_id, token, products, progress_bar, status_slot):
     result = SyncResult(label="Feed V2", total=len(products))
     headers = {"x-retailer-id": retailer_id, "x-token": token, "Content-Type": "application/json"}
     min_interval = 1.0 / RATE_LIMIT
@@ -289,17 +377,12 @@ def run_v2_sync(retailer_id, token, products, progress_bar, status_text):
         for idx, batch in enumerate(batches):
             if idx > 0:
                 time.sleep(min_interval)
-            ok = _feed_post(session, API_FEED_V2, {"products": batch}, headers, result, f"Batch {idx + 1}")
-            if ok:
-                result.synced += len(batch)
-            else:
-                result.failed += len(batch)
-            progress_bar.progress((idx + 1) / len(batches), text=f"Batch {idx + 1}/{len(batches)}")
-            status_text.text(f"Synced {result.synced}/{result.total} products")
+            _sync_batch(session, API_FEED_V2, {"products": batch}, headers, result, batch,
+                        idx, len(batches), progress_bar, status_slot)
     return result
 
 
-def run_ml_sync(retailer_id, token, language, products, progress_bar, status_text):
+def run_ml_sync(retailer_id, token, language, products, progress_bar, status_slot):
     result = SyncResult(label=f"Multi-Language ({language})", total=len(products))
     headers = {"x-retailer-id": retailer_id, "x-token": token, "Content-Type": "application/json"}
     min_interval = 1.0 / RATE_LIMIT
@@ -314,13 +397,8 @@ def run_ml_sync(retailer_id, token, language, products, progress_bar, status_tex
                 f"[Batch {idx + 1}] Sending {len(ml_batch)} products, "
                 f"fields={sorted(ml_batch[0].keys()) if ml_batch else '?'}"
             )
-            ok = _feed_post(session, API_MULTI_LANG, payload, headers, result, f"Batch {idx + 1}")
-            if ok:
-                result.synced += len(batch)
-            else:
-                result.failed += len(batch)
-            progress_bar.progress((idx + 1) / len(batches), text=f"Batch {idx + 1}/{len(batches)}")
-            status_text.text(f"Synced {result.synced}/{result.total} products")
+            _sync_batch(session, API_MULTI_LANG, payload, headers, result, batch,
+                        idx, len(batches), progress_bar, status_slot)
     return result
 
 
@@ -609,16 +687,13 @@ elif current == "single":
             progress = st.progress(0, text="Starting...")
             status = st.empty()
             result = run_v2_sync(retailer_id, token, products, progress, status)
-            if result.failed == 0:
-                st.success(f"**{result.synced:,}/{result.total:,}** products synced ✅")
+            if show_sync_outcome(result, status):
                 play_success()
                 st.markdown("---")
-                st.markdown("**✅ Stage 1 complete!** Your product feed is live.")
+                st.markdown("**✅ Stage 1 complete!** Your product feed has been submitted.")
                 if st.button("Next → Onboard Advertisers", key="s_next_adv", type="primary"):
                     go_to("adv_main")
                     st.rerun()
-            else:
-                st.error(f"{result.synced:,} synced, {result.failed:,} failed ❌")
             with st.expander("Sync logs"):
                 for line in result.logs:
                     st.text(line)
@@ -672,12 +747,9 @@ elif current == "multi_step1":
             progress = st.progress(0, text="Starting...")
             status = st.empty()
             result = run_v2_sync(retailer_id, token, products, progress, status)
-            if result.failed == 0:
-                st.success(f"**{result.synced:,}/{result.total:,}** products synced ✅")
+            if show_sync_outcome(result, status):
                 st.session_state["v2_sync_done"] = True
                 play_success()
-            else:
-                st.error(f"{result.synced:,} synced, {result.failed:,} failed ❌")
             with st.expander("Sync logs"):
                 for line in result.logs:
                     st.text(line)
@@ -765,17 +837,14 @@ elif current == "multi_step2":
                 progress = st.progress(0, text=f"Starting ML sync (language={ml_lang})...")
                 status = st.empty()
                 result = run_ml_sync(retailer_id, token, ml_lang, products_raw, progress, status)
-                if result.failed == 0:
-                    st.success(f"**{result.synced:,}/{result.total:,}** products synced ✅  (language=`{ml_lang}`)")
+                if show_sync_outcome(result, status):
                     st.session_state["ml_sync_done"] = True
                     play_success()
                     st.markdown("---")
-                    st.markdown("**✅ Stage 1 complete!** Both V2 and multi-language feeds are live.")
+                    st.markdown("**✅ Stage 1 complete!** Both V2 and multi-language feeds have been submitted.")
                     if st.button("Next → Onboard Advertisers", key="m2_next_adv", type="primary"):
                         go_to("adv_main")
                         st.rerun()
-                else:
-                    st.error(f"{result.synced:,} synced, {result.failed:,} failed ❌")
                 with st.expander("Sync logs"):
                     for line in result.logs:
                         st.text(line)
